@@ -240,12 +240,11 @@ def load_mosaic_top5_indexed(dma_codes: tuple) -> pd.DataFrame:
 def load_audience_columns() -> pd.DataFrame:
     """All BOOLEAN columns from experian_consumerview + experian_marketing_attributes."""
     return run_query("""
-        SELECT column_name, table_name AS source_table
+        SELECT column_name, 'experian_consumerview' AS source_table
         FROM locality_dev.information_schema.columns
-        WHERE table_schema IN ('silver', 'gold')
-          AND table_name IN ('experian_consumerview', 'experian_marketing_attributes')
-          AND data_type = 'boolean'
-        GROUP BY column_name, table_name
+        WHERE table_schema = 'silver'
+          AND table_name   = 'experian_consumerview'
+          AND data_type    = 'BOOLEAN'
         ORDER BY column_name
     """)
 
