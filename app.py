@@ -571,18 +571,6 @@ def _render_cv_suggestion_section(
 
     top10 = cv_df.head(10)
 
-    # ── Top 10 overlap table ──────────────────────────────────────────────────
-    st.markdown(
-        f"Top {len(top10)} ConsumerView audiences by household overlap with "
-        f"the {dma_name} Mosaic persona:",
-        unsafe_allow_html=False,
-    )
-    st.dataframe(
-        top10.rename(columns={"label": "Audience", "overlap_pct": "Mosaic HH Overlap %",
-                               "source_table": "Source"})[["Audience", "Mosaic HH Overlap %", "Source"]],
-        use_container_width=True, hide_index=True,
-    )
-
     # ── LLM behavioral + demographic summary ─────────────────────────────────
     with st.spinner("Generating audience summary…"):
         summary = generate_cv_audience_summary(
