@@ -1,27 +1,30 @@
 """
 Persona Overview
-[TODO: Add description of what this app does]
+Top-indexing Experian Mosaic audience profiles and AI-generated personas by DMA.
 
-Data model (fill in as you design):
-  locality_dev.akkio.locality_attributes_latest      → LOCALITY_ID, LUID, DMA_CODE, demo cols
-  locality_dev.akkio.experian_mosaic_segments        → LOCALITY_ID, SEGMENT_ID, SEGMENT_SOURCE
-  locality_dev.akkio.experian_mosaic_hh_decode       → mosaic_code, mosaic_name
-  locality_dev.gold.experian_marketing_attributes    → recd_luid, age/gender/income/education
-  locality_dev.silver.deepsync_consumer_attribute_silver → DS_ID, 200 interest/lifestyle cols
-  locality_dev.default.dma_codes_v3                  → dma_code, dma_name (lookup)
+For each selected DMA, finds the 5 Mosaic segments that over-index most relative
+to the national average, then calls an LLM to synthesize a natural-language
+audience persona from those segments.
+
+Data model:
+  locality_dev.akkio.locality_attributes_latest    → LOCALITY_ID, DMA_CODE (108M HH spine)
+  locality_dev.akkio.experian_mosaic_segments      → LOCALITY_ID, SEGMENT_ID
+  locality_dev.akkio.experian_mosaic_hh_decode     → mosaic_code, mosaic_name
+  locality_dev.default.dma_codes_v3                → dma_code, dma_name
 """
 
 import os
-import re
+import json
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 from databricks import sql
+import openai
 
 
-# ── Configuration ─────────────────────────────────────────────────────────────
+# ── Configuration ──────────────────────────────────────────────────────────────
 def _cfg(env_key: str, secret_key: str | None = None) -> str:
-    """Read config from st.secrets (case-insensitive) then os.environ."""
+    """Read from st.secrets (case-insensitive) then os.environ."""
     for key in [secret_key or env_key.lower(), env_key]:
         try:
             val = st.secrets.get(key, "")
@@ -37,7 +40,7 @@ HTTP_PATH       = _cfg("DATABRICKS_HTTP_PATH")
 TOKEN           = _cfg("DATABRICKS_TOKEN")
 
 
-# ── Palette ───────────────────────────────────────────────────────────────────
+# ── Palette ────────────────────────────────────────────────────────────────────
 NAVY       = "#1B2A4A"
 CYAN       = "#00BCD4"
 LIGHT_CYAN = "#80DEEA"
@@ -49,12 +52,13 @@ AMBER      = "#FFB74D"
 
 # ── DB helpers ─────────────────────────────────────────────────────────────────
 def _conn():
-    if not SERVER_HOSTNAME:
-        raise ValueError("DATABRICKS_SERVER_HOSTNAME secret is missing or empty.")
-    if not HTTP_PATH:
-        raise ValueError("DATABRICKS_HTTP_PATH secret is missing or empty.")
-    if not TOKEN:
-        raise ValueError("DATABRICKS_TOKEN secret is missing or empty.")
+    for name, val in [
+        ("DATABRICKS_SERVER_HOSTNAME", SERVER_HOSTNAME),
+        ("DATABRICKS_HTTP_PATH",       HTTP_PATH),
+        ("DATABRICKS_TOKEN",           TOKEN),
+    ]:
+        if not val:
+            raise ValueError(f"{name} secret is missing or empty.")
     return sql.connect(
         server_hostname=SERVER_HOSTNAME.strip(),
         http_path=HTTP_PATH.strip(),
@@ -77,18 +81,10 @@ def fmt_int(v) -> str:
 
 
 def fmt_pct(v) -> str:
-    return f"{float(v):.1%}"
+    return f"{float(v):.1f}%"
 
 
-def fmt_label(col: str) -> str:
-    """snake_case → Title Case; strip leading Rc prefix."""
-    label = col.replace("_", " ").title()
-    if label.lower().startswith("rc "):
-        label = label[3:]
-    return label
-
-
-# ── Styles ─────────────────────────────────────────────────────────────────────
+# ── CSS ────────────────────────────────────────────────────────────────────────
 CSS = f"""
 <style>
 .block-container {{ padding-top: 1.25rem; }}
@@ -106,161 +102,36 @@ CSS = f"""
     border-radius: 999px; border: 1px solid {BORDER};
     margin-bottom: 0.5rem;
 }}
-.kpi-card {{
-    background: {NAVY}; border-radius: 8px; padding: 0.85rem 1.1rem;
-    border: 1px solid {BORDER};
+.persona-card {{
+    background: {NAVY}; border: 1px solid {BORDER}; border-radius: 10px;
+    padding: 1.25rem 1.5rem; margin-bottom: 0.5rem;
+    border-left: 4px solid {CYAN};
 }}
-.kpi-card .val {{ font-size: 1.45rem; font-weight: 700; color: {LIME}; }}
-.kpi-card .lbl {{ font-size: 0.72rem; color: {LIGHT_CYAN}; margin-top: 0.12rem; }}
+.persona-card h3 {{
+    color: {CYAN}; margin: 0 0 0; font-size: 1.1rem; display: inline;
+}}
+.persona-card .hh-sub {{
+    font-size: 0.75rem; color: {LIGHT_CYAN}; font-weight: 400; margin-left: 0.5rem;
+}}
+.persona-quote {{
+    background: {DARK_BG}; border-left: 3px solid {LIME};
+    border-radius: 0 8px 8px 0; padding: 0.9rem 1.1rem; margin-top: 0.75rem;
+}}
+.persona-quote .qlabel {{
+    font-size: 0.68rem; color: {LIME}; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.09em; margin-bottom: 0.4rem;
+}}
+.persona-quote .qtext {{
+    font-size: 0.92rem; color: {LIGHT_CYAN}; line-height: 1.65;
+}}
 </style>
 """
 
 
-# ── Shared UI: Boolean audience selector ──────────────────────────────────────
-def _boolean_selector(options: list, key_prefix: str) -> tuple:
-    """
-    Renders the vertical Include / AND / BUT Exclude boolean UI.
-    Returns (inc_any_labels, inc_all_labels, exc_labels).
-    key_prefix must be unique per tab (e.g. 'mosaic', 'demo', 'ds').
-    """
-    st.markdown(
-        '<div style="font-size:0.9rem;margin-bottom:6px;">'
-        '<span style="color:#2ECC71;font-weight:700;">Include</span> '
-        'viewers that belong to <strong>any</strong> of these segments</div>',
-        unsafe_allow_html=True,
-    )
-    inc_any = st.multiselect(
-        "", options, key=f"{key_prefix}_inc_any",
-        placeholder="Search segments…", label_visibility="collapsed",
-    )
-    st.markdown(
-        '<div style="margin:12px 0 2px 0;">'
-        f'<span style="background:{NAVY};border:1px solid {BORDER};color:{LIGHT_CYAN};'
-        'font-size:0.7rem;font-weight:700;padding:3px 14px;border-radius:4px;'
-        'letter-spacing:0.08em;">AND</span></div>'
-        '<div style="font-size:0.85rem;color:#aaa;margin-bottom:6px;">'
-        'That <strong>also</strong> belong to these segments '
-        '<em style="color:#555;">(Optional)</em></div>',
-        unsafe_allow_html=True,
-    )
-    inc_all = st.multiselect(
-        "", options, key=f"{key_prefix}_inc_all",
-        placeholder="Search segments…", label_visibility="collapsed",
-    )
-    st.markdown(
-        '<div style="margin:12px 0 2px 0;">'
-        '<span style="background:#2a1515;border:1px solid #5a2525;color:#E74C3C;'
-        'font-size:0.7rem;font-weight:700;padding:3px 14px;border-radius:4px;'
-        'letter-spacing:0.08em;">BUT</span></div>'
-        '<div style="font-size:0.9rem;margin-bottom:6px;">'
-        '<span style="color:#E74C3C;font-weight:700;">Exclude</span> '
-        'viewers that belong to <strong>any</strong> of these segments</div>',
-        unsafe_allow_html=True,
-    )
-    exc = st.multiselect(
-        "", options, key=f"{key_prefix}_exc",
-        placeholder="Search segments…", label_visibility="collapsed",
-    )
-    return inc_any, inc_all, exc
-
-
-# ── Shared UI: Results renderer ────────────────────────────────────────────────
-def _render_results(
-    result: pd.DataFrame,
-    audience_label: str,
-    n_markets: int,
-    total_hhs: int,
-    total_aud: int,
-    overall_pct: float,
-    *,
-    hh_col: str,
-    hh_label: str,
-    pct_label: str,
-    bar_color: str,
-    csv_key: str,
-    csv_file: str,
-) -> None:
-    """KPI cards, results table, bar chart, CSV export — shared across tabs."""
-    c1, c2, c3, c4 = st.columns(4)
-    for col_obj, val, lbl in [
-        (c1, str(n_markets),       "Markets Selected"),
-        (c2, fmt_int(total_hhs),   hh_label),
-        (c3, fmt_int(total_aud),   f"{audience_label} HHs"),
-        (c4, fmt_pct(overall_pct), f"Avg {pct_label}"),
-    ]:
-        col_obj.markdown(
-            f'<div class="kpi-card"><div class="val">{val}</div>'
-            f'<div class="lbl">{lbl}</div></div>',
-            unsafe_allow_html=True,
-        )
-    st.markdown("")
-    st.markdown(
-        f'<div class="step-pill">Results — {n_markets}-Market Footprint · {audience_label}</div>',
-        unsafe_allow_html=True,
-    )
-    rows = []
-    for _, r in result.sort_values(hh_col, ascending=False).iterrows():
-        aud_pct_val = fmt_pct(float(r["audience_pct"])) if pd.notna(r["audience_pct"]) else "—"
-        rows.append({
-            "DMA":                              r["dma_name"],
-            "US HH Rank":                       int(r["us_hh_rank"]),
-            hh_label:                           fmt_int(int(r[hh_col])),
-            f"% of {n_markets}-Mkt Footprint":  fmt_pct(float(r["footprint_pct"])),
-            f"{audience_label} (HHs)":          fmt_int(int(r["audience_hhs"])),
-            f"{audience_label} {pct_label}":    aud_pct_val,
-        })
-    rows.append({
-        "DMA":                              "TOTAL",
-        "US HH Rank":                       "",
-        hh_label:                           fmt_int(total_hhs),
-        f"% of {n_markets}-Mkt Footprint":  "100.0%",
-        f"{audience_label} (HHs)":          fmt_int(total_aud),
-        f"{audience_label} {pct_label}":    fmt_pct(overall_pct),
-    })
-    disp_df  = pd.DataFrame(rows)
-    last_idx = len(disp_df) - 1
-
-    def _row_style(row):
-        if row.name == last_idx:
-            return [f"background-color: {NAVY}; font-weight: bold; color: {LIME}"] * len(row)
-        return [""] * len(row)
-
-    st.dataframe(disp_df.style.apply(_row_style, axis=1), use_container_width=True, hide_index=True)
-
-    chart = result.sort_values("audience_pct", ascending=True).copy()
-    chart["pct_f"] = chart["audience_pct"].apply(lambda v: float(v) * 100 if pd.notna(v) else 0.0)
-    fig = go.Figure(go.Bar(
-        x=chart["pct_f"].tolist(),
-        y=chart["dma_name"].tolist(),
-        orientation="h",
-        marker_color=bar_color,
-        text=chart["audience_pct"].apply(lambda v: fmt_pct(float(v)) if pd.notna(v) else "—").tolist(),
-        textposition="outside",
-    ))
-    fig.update_layout(
-        title=dict(text=f"{audience_label} — {pct_label} by DMA", font_color=LIGHT_CYAN),
-        xaxis=dict(title=pct_label, tickformat=".1f", ticksuffix="%",
-                   gridcolor=BORDER, title_font_color=LIGHT_CYAN),
-        yaxis=dict(gridcolor=BORDER),
-        plot_bgcolor=DARK_BG, paper_bgcolor=DARK_BG, font_color=LIGHT_CYAN,
-        height=max(320, 42 * len(chart)), margin=dict(l=210, r=90, t=55, b=40),
-    )
-    fig.add_vline(x=overall_pct * 100, line_dash="dash", line_color=LIME,
-                  annotation_text=f"Avg {fmt_pct(overall_pct)}", annotation_font_color=LIME)
-    st.plotly_chart(fig, use_container_width=True)
-
-    csv_bytes = disp_df.to_csv(index=False).encode()
-    st.download_button("📥 Export CSV", data=csv_bytes, file_name=csv_file,
-                       mime="text/csv", key=csv_key)
-
-
 # ── Data loaders ───────────────────────────────────────────────────────────────
-# DMA universe is sourced from locality_attributes_latest (LOCALITY_ID spine)
-# for self-consistency with audience numerators in this app.
-
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_dma_list() -> pd.DataFrame:
-    """All DMAs with HH counts and national rank."""
+    """All DMAs with HH counts from the LOCALITY_ID spine."""
     df = run_query("""
         SELECT
             d.dma_code,
@@ -279,85 +150,190 @@ def load_dma_list() -> pd.DataFrame:
     return df
 
 
-# TODO: Add loaders for each tab's data source, e.g.:
-#
-# @st.cache_data(ttl=3600, show_spinner=False)
-# def load_mosaic_segments() -> pd.DataFrame:
-#     """All Mosaic persona codes + names for the segment dropdown."""
-#     return run_query("""
-#         SELECT DISTINCT s.SEGMENT_ID AS mosaic_code, d.mosaic_name
-#         FROM locality_dev.akkio.experian_mosaic_segments s
-#         JOIN locality_dev.akkio.experian_mosaic_hh_decode d
-#           ON s.SEGMENT_ID = d.mosaic_code
-#         ORDER BY mosaic_code
-#     """)
-#
-# @st.cache_data(ttl=1800, show_spinner=False)
-# def load_mosaic_market_data(dma_codes: tuple, mosaic_code: str) -> pd.DataFrame:
-#     """Mosaic persona penetration per DMA."""
-#     dma_filter = ", ".join(f"'{c}'" for c in dma_codes)
-#     df = run_query(f"""
-#         SELECT
-#             d.dma_name,
-#             a.DMA_CODE                                         AS dma_code,
-#             COUNT(DISTINCT a.LOCALITY_ID)                      AS hh_count,
-#             COUNT(DISTINCT CASE WHEN s.SEGMENT_ID = '{mosaic_code}'
-#                                 THEN a.LOCALITY_ID END)        AS audience_hhs
-#         FROM locality_dev.akkio.locality_attributes_latest    a
-#         JOIN locality_dev.default.dma_codes_v3                d  ON a.DMA_CODE = CAST(d.dma_code AS STRING)
-#         LEFT JOIN locality_dev.akkio.experian_mosaic_segments s  ON a.LOCALITY_ID = s.LOCALITY_ID
-#         WHERE a.DMA_CODE IN ({dma_filter})
-#         GROUP BY d.dma_name, a.DMA_CODE
-#         ORDER BY hh_count DESC
-#     """)
-#     df["hh_count"]    = df["hh_count"].astype(int)
-#     df["audience_hhs"] = df["audience_hhs"].astype(int)
-#     return df
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_mosaic_top5_indexed(dma_codes: tuple) -> pd.DataFrame:
+    """
+    Top 5 Mosaic segments per DMA ranked by index score.
+    Index = (DMA segment %) / (national segment %).
+    Segments with < 500 HHs in the DMA are excluded to suppress noise.
+    """
+    dma_filter = ", ".join(f"'{c}'" for c in dma_codes)
+    df = run_query(f"""
+    WITH national_universe AS (
+        SELECT COUNT(DISTINCT LOCALITY_ID) AS total_national_hhs
+        FROM locality_dev.akkio.locality_attributes_latest
+    ),
+    national_seg AS (
+        SELECT SEGMENT_ID, COUNT(DISTINCT LOCALITY_ID) AS national_seg_hhs
+        FROM locality_dev.akkio.experian_mosaic_segments
+        GROUP BY SEGMENT_ID
+    ),
+    dma_totals AS (
+        SELECT DMA_CODE, COUNT(DISTINCT LOCALITY_ID) AS dma_total_hhs
+        FROM locality_dev.akkio.locality_attributes_latest
+        WHERE DMA_CODE IN ({dma_filter})
+        GROUP BY DMA_CODE
+    ),
+    dma_seg AS (
+        SELECT a.DMA_CODE, s.SEGMENT_ID, COUNT(DISTINCT a.LOCALITY_ID) AS dma_seg_hhs
+        FROM locality_dev.akkio.locality_attributes_latest a
+        JOIN locality_dev.akkio.experian_mosaic_segments   s ON a.LOCALITY_ID = s.LOCALITY_ID
+        WHERE a.DMA_CODE IN ({dma_filter})
+        GROUP BY a.DMA_CODE, s.SEGMENT_ID
+    ),
+    ranked AS (
+        SELECT
+            d.dma_name,
+            ds.DMA_CODE                                                           AS dma_code,
+            ds.SEGMENT_ID                                                         AS mosaic_code,
+            dec.mosaic_name,
+            dt.dma_total_hhs,
+            ds.dma_seg_hhs                                                        AS audience_hhs,
+            ROUND(ds.dma_seg_hhs * 100.0 / dt.dma_total_hhs,             2)      AS dma_pct,
+            ROUND(ns.national_seg_hhs * 100.0 / nu.total_national_hhs,   2)      AS national_pct,
+            ROUND(
+                (ds.dma_seg_hhs * 1.0 / dt.dma_total_hhs)
+                / NULLIF(ns.national_seg_hhs * 1.0 / nu.total_national_hhs, 0),
+            2)                                                                    AS index_score,
+            ROW_NUMBER() OVER (
+                PARTITION BY ds.DMA_CODE
+                ORDER BY
+                    (ds.dma_seg_hhs * 1.0 / dt.dma_total_hhs)
+                    / NULLIF(ns.national_seg_hhs * 1.0 / nu.total_national_hhs, 0) DESC
+            )                                                                     AS rn
+        FROM dma_seg ds
+        JOIN dma_totals      dt  ON dt.DMA_CODE    = ds.DMA_CODE
+        JOIN national_seg    ns  ON ns.SEGMENT_ID  = ds.SEGMENT_ID
+        CROSS JOIN national_universe nu
+        JOIN locality_dev.default.dma_codes_v3            d
+          ON ds.DMA_CODE = CAST(d.dma_code AS STRING)
+        JOIN locality_dev.akkio.experian_mosaic_hh_decode dec
+          ON dec.mosaic_code = ds.SEGMENT_ID
+        WHERE ds.dma_seg_hhs >= 500
+    )
+    SELECT dma_name, dma_code, mosaic_code, mosaic_name,
+           dma_total_hhs, audience_hhs, dma_pct, national_pct, index_score
+    FROM   ranked
+    WHERE  rn <= 5
+    ORDER  BY dma_name, index_score DESC
+    """)
+    for col in ["dma_pct", "national_pct", "index_score"]:
+        df[col] = df[col].astype(float)
+    for col in ["dma_total_hhs", "audience_hhs"]:
+        df[col] = df[col].astype(int)
+    return df
 
 
-# ── Tab functions ──────────────────────────────────────────────────────────────
-# TODO: Add one function per tab. Signature mirrors market_overview pattern:
-#
-# def _mosaic_tab(selected_names, selected_codes, n_markets, dma_df) -> None:
-#     st.markdown('<div class="step-pill">Step 2 — Select Persona</div>',
-#                 unsafe_allow_html=True)
-#
-#     with st.spinner("Loading Mosaic segments…"):
-#         seg_df = load_mosaic_segments()
-#
-#     seg_mode = st.radio(
-#         "Selection mode:",
-#         ["Single segment", "Boolean logic  (AND / OR / NOT)"],
-#         horizontal=True, label_visibility="collapsed", key="mosaic_mode",
-#     )
-#
-#     seg_labels = seg_df["mosaic_name"].tolist()
-#
-#     if seg_mode == "Single segment":
-#         chosen = st.selectbox("Choose a persona:", [""] + seg_labels, key="mosaic_single",
-#                               format_func=lambda x: "— Select —" if x == "" else x)
-#         if not chosen:
-#             return
-#         audience_label = chosen
-#         mosaic_code = seg_df.loc[seg_df["mosaic_name"] == chosen, "mosaic_code"].iloc[0]
-#         with st.spinner(f"Loading '{chosen}'…"):
-#             result = load_mosaic_market_data(tuple(sorted(selected_codes)), mosaic_code)
-#     else:
-#         inc_any, inc_all, exc = _boolean_selector(seg_labels, key_prefix="mosaic")
-#         # TODO: build boolean query and call loader
-#         st.info("Boolean mode coming soon.")
-#         return
-#
-#     result = result.merge(dma_df[["dma_code", "us_hh_rank"]], on="dma_code", how="left")
-#     result["footprint_pct"] = result["hh_count"] / result["hh_count"].sum()
-#     result["audience_pct"]  = result["audience_hhs"] / result["hh_count"].replace(0, pd.NA)
-#     total_hhs   = int(result["hh_count"].sum())
-#     total_aud   = int(result["audience_hhs"].sum())
-#     overall_pct = total_aud / total_hhs if total_hhs > 0 else 0.0
-#
-#     _render_results(result, audience_label, n_markets, total_hhs, total_aud, overall_pct,
-#                     hh_col="hh_count", hh_label="Total HHs", pct_label="% of HHs",
-#                     bar_color=CYAN, csv_key="mosaic_csv", csv_file="persona_overview.csv")
+@st.cache_data(ttl=3600, show_spinner=False)
+def generate_persona(dma_name: str, top5_json: str) -> str:
+    """
+    LLM call: synthesize a 2-3 sentence audience persona from top 5 Mosaic segments.
+    top5_json is a JSON string (list of dicts) — used as the cache key.
+    """
+    segments = json.loads(top5_json)
+    lines = "\n".join(
+        f"  {i+1}. {s['mosaic_name']} — {s['dma_pct']:.1f}% of HHs "
+        f"(index: {s['index_score']:.2f}x national)"
+        for i, s in enumerate(segments)
+    )
+    prompt = (
+        f"You are a media planning strategist. Based on the top 5 over-indexing "
+        f"Experian Mosaic audience segments in the {dma_name} DMA, write a 2-3 sentence "
+        f"audience persona capturing this market's dominant household profile — "
+        f"their lifestyle, values, and media consumption habits.\n\n"
+        f"Top 5 over-indexing Mosaic segments in {dma_name}:\n{lines}\n\n"
+        f"Start with \"This market's audience...\" Be specific and actionable for a media buyer."
+    )
+    client = openai.OpenAI(
+        api_key=TOKEN,
+        base_url=f"https://{SERVER_HOSTNAME}/serving-endpoints",
+    )
+    resp = client.chat.completions.create(
+        model="databricks-claude-sonnet-4-6",
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=280,
+        temperature=0.4,
+    )
+    return resp.choices[0].message.content.strip()
+
+
+# ── Persona card renderer ──────────────────────────────────────────────────────
+def _render_persona_card(
+    dma_name: str,
+    top5: pd.DataFrame,
+    persona_text: str,
+    card_idx: int,
+) -> None:
+    """One DMA: header + side-by-side [ranked table | index bar chart] + AI persona quote."""
+    total_hhs = fmt_int(int(top5["dma_total_hhs"].iloc[0]))
+
+    st.markdown(
+        f'<div class="persona-card">'
+        f'<h3>📍 {dma_name}</h3>'
+        f'<span class="hh-sub">{total_hhs} HHs</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    col_tbl, col_chart = st.columns([1.15, 0.85])
+
+    with col_tbl:
+        st.markdown('<div class="step-pill">Top 5 Indexing Segments</div>', unsafe_allow_html=True)
+        tbl = pd.DataFrame([
+            {
+                "#":              i + 1,
+                "Mosaic Segment": r["mosaic_name"],
+                "DMA %":          fmt_pct(r["dma_pct"]),
+                "Natl %":         fmt_pct(r["national_pct"]),
+                "Index":          f"{r['index_score']:.2f}×",
+            }
+            for i, r in top5.iterrows()
+        ])
+        st.dataframe(tbl, use_container_width=True, hide_index=True)
+
+    with col_chart:
+        chart = top5.sort_values("index_score", ascending=True)
+        labels = [
+            (n[:32] + "…") if len(n) > 32 else n
+            for n in chart["mosaic_name"].tolist()
+        ]
+        colors = [LIME if v >= 1.5 else CYAN for v in chart["index_score"]]
+        fig = go.Figure(go.Bar(
+            x=chart["index_score"].tolist(),
+            y=labels,
+            orientation="h",
+            marker_color=colors,
+            text=[f"{v:.2f}×" for v in chart["index_score"]],
+            textposition="outside",
+        ))
+        fig.update_layout(
+            xaxis=dict(
+                title="Index vs National",
+                gridcolor=BORDER,
+                title_font_color=LIGHT_CYAN,
+            ),
+            yaxis=dict(gridcolor=BORDER),
+            plot_bgcolor=DARK_BG,
+            paper_bgcolor=DARK_BG,
+            font_color=LIGHT_CYAN,
+            height=220,
+            margin=dict(l=10, r=70, t=15, b=40),
+        )
+        fig.add_vline(
+            x=1.0, line_dash="dash", line_color=AMBER,
+            annotation_text="Natl avg", annotation_font_color=AMBER,
+        )
+        st.plotly_chart(fig, use_container_width=True, key=f"idx_chart_{card_idx}")
+
+    # AI persona quote block
+    st.markdown(
+        f'<div class="persona-quote">'
+        f'<div class="qlabel">✨ AI Persona</div>'
+        f'<div class="qtext">{persona_text}</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown("<br>", unsafe_allow_html=True)
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -373,11 +349,11 @@ def main():
     st.markdown("""
     <div class="header-bar">
         <h1>👤 Persona Overview</h1>
-        <p>TODO: Add description</p>
+        <p>Top-indexing Mosaic audience profiles + AI-generated personas by DMA</p>
     </div>
     """, unsafe_allow_html=True)
 
-    # ── Step 1: DMA multiselect (shared across all tabs) ──────────────────────
+    # ── Step 1: Market selection ───────────────────────────────────────────────
     st.markdown('<div class="step-pill">Step 1 — Select Markets</div>', unsafe_allow_html=True)
 
     with st.spinner("Loading DMA universe…"):
@@ -399,20 +375,36 @@ def main():
         return
 
     selected_codes = [dma_code_of[n] for n in selected_names]
-    n_markets      = len(selected_codes)
 
-    # ── Tabs — add one per data source ────────────────────────────────────────
+    # ── Step 2: Index Mosaic segments ─────────────────────────────────────────
     st.markdown("---")
-    # TODO: Uncomment and extend once tab functions are implemented above
-    # tab1, tab2 = st.tabs(["  👤  Mosaic Personas  ", "  📊  Demographics  "])
-    # with tab1:
-    #     _mosaic_tab(selected_names, selected_codes, n_markets, dma_df)
-    # with tab2:
-    #     _demo_tab(selected_names, selected_codes, n_markets, dma_df)
+    st.markdown('<div class="step-pill">Step 2 — Audience Personas</div>', unsafe_allow_html=True)
 
-    tab1, = st.tabs(["  👤  Personas (coming soon)  "])
-    with tab1:
-        st.info("🚧  Implement a loader and tab function, then wire it in above.")
+    with st.spinner(f"Indexing Mosaic segments for {len(selected_names)} market(s)…"):
+        top5_all = load_mosaic_top5_indexed(tuple(sorted(selected_codes)))
+
+    if top5_all.empty:
+        st.error("No Mosaic index data returned. Check experian_mosaic_segments is populated.")
+        return
+
+    # ── Step 3: One persona card per DMA ──────────────────────────────────────
+    for card_idx, dma_name in enumerate(selected_names, start=1):
+        dma_top5 = (
+            top5_all[top5_all["dma_name"] == dma_name]
+            .head(5)
+            .reset_index(drop=True)
+        )
+        if dma_top5.empty:
+            st.warning(f"No Mosaic index data found for {dma_name}.")
+            continue
+
+        with st.spinner(f"Generating persona for {dma_name}…"):
+            top5_json = dma_top5[
+                ["mosaic_name", "dma_pct", "national_pct", "index_score"]
+            ].to_json(orient="records")
+            persona_text = generate_persona(dma_name, top5_json)
+
+        _render_persona_card(dma_name, dma_top5, persona_text, card_idx)
 
 
 if __name__ == "__main__":
