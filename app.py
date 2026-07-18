@@ -388,14 +388,14 @@ def llm_narrow_cv_candidates(
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def generate_cv_boolean_logic(
+def generate_cv_audience_summary(
     dma_name: str,
     top_cv_json: str,
     persona_text: str,
 ) -> str:
     """
-    LLM organizes top ConsumerView audiences by overlap into boolean groups.
-    Returns JSON: {"include_any": [...labels], "include_all": [...labels], "exclude": [...labels]}
+    LLM synthesizes top ConsumerView overlap segments into a behavioral + demographic description.
+    Returns plain text (2-3 sentences).
     """
     top_cv = json.loads(top_cv_json)
     lines  = "\n".join(
@@ -403,16 +403,15 @@ def generate_cv_boolean_logic(
         for i, r in enumerate(top_cv)
     )
     prompt = (
-        f"You are a media planning strategist. Organize these Experian ConsumerView "
-        f"audience segments (ranked by overlap with a Mosaic persona in {dma_name}) "
-        f"into boolean targeting groups for a media buyer.\n\n"
+        f"Based on the top Experian ConsumerView audience segments overlapping with "
+        f"the dominant Mosaic households in {dma_name}, write a brief behavioral and "
+        f"demographic description of this audience.\n\n"
         f"Persona: {persona_text[:300]}\n\n"
-        f"ConsumerView audiences by overlap:\n{lines}\n\n"
-        f"Return ONLY a JSON object with three keys:\n"
-        f"  include_any: audiences to include if the HH matches ANY of them (primary reach)\n"
-        f"  include_all: audiences the HH should match ALL of (optional refinement; keep short)\n"
-        f"  exclude: audiences that would contradict this persona (optional; keep short or empty)\n\n"
-        f"Use the exact label strings from the list above. Return only valid JSON."
+        f"Top overlapping ConsumerView segments:\n{lines}\n\n"
+        f"Write 2-3 sentences covering: who they are demographically, what behaviors "
+        f"and interests define them, and what lifestyle stage they're in. "
+        f"Be specific and grounded in the segments listed. No media recommendations. "
+        f"No 'This audience' or 'These households' opener."
     )
     client = openai.OpenAI(
         api_key=TOKEN,
@@ -421,13 +420,10 @@ def generate_cv_boolean_logic(
     resp = client.chat.completions.create(
         model="databricks-claude-sonnet-4-6",
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=500,
-        temperature=0.2,
+        max_tokens=300,
+        temperature=0.3,
     )
-    raw   = resp.choices[0].message.content.strip()
-    start = raw.find("{")
-    end   = raw.rfind("}") + 1
-    return raw[start:end] if start >= 0 else '{"include_any":[],"include_all":[],"exclude":[]}'
+    return resp.choices[0].message.content.strip()
 
 
 # ── Renderers ──────────────────────────────────────────────────────────────────
@@ -587,54 +583,23 @@ def _render_cv_suggestion_section(
         use_container_width=True, hide_index=True,
     )
 
-    # ── LLM boolean logic grouping ────────────────────────────────────────────
-    with st.spinner("Organizing into boolean targeting logic…"):
-        logic_json = generate_cv_boolean_logic(
+    # ── LLM behavioral + demographic summary ─────────────────────────────────
+    with st.spinner("Generating audience summary…"):
+        summary = generate_cv_audience_summary(
             dma_name, top10.to_json(orient="records"), persona_text
         )
 
-    try:
-        logic = json.loads(logic_json)
-    except Exception:
-        logic = {"include_any": [], "include_all": [], "exclude": []}
-
-    inc_any = logic.get("include_any", [])
-    inc_all = logic.get("include_all", [])
-    exclude = logic.get("exclude",     [])
-
-    def _pill(label: str, cls: str) -> str:
-        return f'<span class="pill {cls}">{label}</span>'
-
-    if inc_any:
-        pills = " ".join(_pill(l, "pill-inc") for l in inc_any)
-        st.markdown(
-            f'<div class="bool-group bool-inc">'
-            f'<div class="bool-head" style="color:#2ECC71;">Include — any of these</div>'
-            f'<div class="bool-pills">{pills}</div></div>',
-            unsafe_allow_html=True,
-        )
-
-    if inc_all:
-        pills = " ".join(_pill(l, "pill-and") for l in inc_all)
-        st.markdown(
-            f'<div class="bool-group bool-and">'
-            f'<div class="bool-head" style="color:{LIGHT_CYAN};">AND — also match all of these (optional)</div>'
-            f'<div class="bool-pills">{pills}</div></div>',
-            unsafe_allow_html=True,
-        )
-
-    if exclude:
-        pills = " ".join(_pill(l, "pill-excl") for l in exclude)
-        st.markdown(
-            f'<div class="bool-group bool-excl">'
-            f'<div class="bool-head" style="color:#E74C3C;">BUT exclude — any of these</div>'
-            f'<div class="bool-pills">{pills}</div></div>',
-            unsafe_allow_html=True,
-        )
+    st.markdown(
+        f'<div class="persona-quote" style="margin-top:1rem;">'
+        f'<div class="qlabel">📊 Behavioral & Demographic Profile</div>'
+        f'<div class="qtext">{summary}</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
 
     st.caption(
-        "💡 Use these in the **Experian Audiences** tab of the "
-        "Target Market Overview app — switch to Boolean mode and paste the segments above."
+        "💡 Use these audiences in the **Experian Audiences** tab of the "
+        "Target Market Overview app to activate this persona."
     )
     st.markdown("</div>", unsafe_allow_html=True)
 
