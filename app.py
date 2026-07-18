@@ -1,11 +1,13 @@
 """
 Persona Overview
-Top-indexing Experian Mosaic audience profiles and AI-generated personas by DMA.
+Top-indexing Experian Mosaic audience profiles + AI-generated personas by DMA.
+Optionally surfaces ConsumerView audiences with high Mosaic HH overlap + boolean logic.
 
 Data model:
   experian_mosaic_segments.LOCALITY_ID
     -> locality_attributes_latest.LOCALITY_ID -> LUID
     -> experian_location.luid -> dma   (DMA bridge — locality_attributes_latest has NO DMA_CODE)
+  experian_consumerview.recd_luid     (526 BOOLEAN audience flags, joined via luid)
   experian_mosaic_hh_decode.mosaic_code -> mosaic_name
   dma_codes_v3.dma_code -> dma_name
 """
@@ -80,6 +82,14 @@ def fmt_pct(v) -> str:
     return f"{float(v):.1f}%"
 
 
+def fmt_label(col: str) -> str:
+    """snake_case → Title Case; strip Rc prefix."""
+    label = col.replace("_", " ").title()
+    if label.lower().startswith("rc "):
+        label = label[3:]
+    return label
+
+
 # ── CSS ────────────────────────────────────────────────────────────────────────
 CSS = f"""
 <style>
@@ -114,6 +124,26 @@ CSS = f"""
     text-transform: uppercase; letter-spacing: 0.09em; margin-bottom: 0.4rem;
 }}
 .persona-quote .qtext {{ font-size: 0.92rem; color: {LIGHT_CYAN}; line-height: 1.65; }}
+.cv-section {{
+    background: {DARK_BG}; border: 1px solid {BORDER}; border-radius: 8px;
+    padding: 1rem 1.25rem; margin-top: 0.75rem;
+}}
+.bool-group {{
+    border-radius: 6px; padding: 0.7rem 1rem; margin-bottom: 0.5rem;
+}}
+.bool-inc  {{ background: #0d2b1a; border-left: 3px solid #2ECC71; }}
+.bool-and  {{ background: #0d1f3a; border-left: 3px solid {LIGHT_CYAN}; }}
+.bool-excl {{ background: #2a1515; border-left: 3px solid #E74C3C; }}
+.bool-head {{ font-size: 0.7rem; font-weight: 700; text-transform: uppercase;
+              letter-spacing: 0.08em; margin-bottom: 0.3rem; }}
+.bool-pills {{ display: flex; flex-wrap: wrap; gap: 0.3rem; }}
+.pill {{
+    display: inline-block; font-size: 0.78rem; padding: 0.2rem 0.6rem;
+    border-radius: 999px; border: 1px solid;
+}}
+.pill-inc  {{ color: #2ECC71; border-color: #2ECC71; }}
+.pill-and  {{ color: {LIGHT_CYAN}; border-color: {LIGHT_CYAN}; }}
+.pill-excl {{ color: #E74C3C; border-color: #E74C3C; }}
 </style>
 """
 
@@ -121,10 +151,6 @@ CSS = f"""
 # ── Data loaders ───────────────────────────────────────────────────────────────
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_dma_list() -> pd.DataFrame:
-    """
-    DMA universe using experian_location as the HH-DMA spine.
-    Note: locality_attributes_latest has no DMA_CODE column.
-    """
     df = run_query("""
         SELECT
             d.dma_code,
@@ -144,13 +170,7 @@ def load_dma_list() -> pd.DataFrame:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_mosaic_top5_indexed(dma_codes: tuple) -> pd.DataFrame:
-    """
-    Top 5 Mosaic segments per DMA ranked by index (DMA% / national%).
-    Bridge: experian_mosaic_segments.LOCALITY_ID
-         -> locality_attributes_latest.LOCALITY_ID -> LUID
-         -> experian_location.luid -> dma
-    Segments with < 500 DMA HHs excluded to suppress noise.
-    """
+    """Top 5 Mosaic segments per DMA ranked by index (DMA% / national%)."""
     dma_filter = ", ".join(f"'{c}'" for c in dma_codes)
     df = run_query(f"""
     WITH
@@ -217,8 +237,86 @@ def load_mosaic_top5_indexed(dma_codes: tuple) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def load_audience_columns() -> pd.DataFrame:
+    """All BOOLEAN columns from experian_consumerview + experian_marketing_attributes."""
+    return run_query("""
+        SELECT column_name, table_name AS source_table
+        FROM locality_dev.information_schema.columns
+        WHERE table_schema IN ('silver', 'gold')
+          AND table_name IN ('experian_consumerview', 'experian_marketing_attributes')
+          AND data_type = 'boolean'
+        GROUP BY column_name, table_name
+        ORDER BY column_name
+    """)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def compute_cv_overlap(
+    dma_code: str,
+    mosaic_codes: tuple,
+    candidate_cols_json: str,
+) -> pd.DataFrame:
+    """
+    Actual ConsumerView overlap rates for ~30 candidate columns
+    against the Mosaic HH set in the DMA.
+    Returns DataFrame: column_name, label, source_table, overlap_pct, sorted desc.
+    """
+    candidates = json.loads(candidate_cols_json)   # list of {column_name, source_table, label}
+    if not candidates:
+        return pd.DataFrame()
+
+    mosaic_filter = ", ".join(f"'{c}'" for c in mosaic_codes)
+
+    # Build one-row SUM query for all candidate columns
+    col_exprs = ",\n        ".join(
+        f"SUM(CASE WHEN cv.`{c['column_name']}` = TRUE THEN 1 ELSE 0 END) AS `{c['column_name']}`"
+        for c in candidates
+    )
+    q = f"""
+    WITH mosaic_hhs AS (
+        SELECT DISTINCT el.luid
+        FROM locality_dev.akkio.experian_mosaic_segments   ms
+        JOIN locality_dev.akkio.locality_attributes_latest la  ON la.LOCALITY_ID = ms.LOCALITY_ID
+        JOIN locality_dev.silver.experian_location         el  ON el.luid        = la.LUID
+        WHERE el.dma = '{dma_code}'
+          AND ms.SEGMENT_ID IN ({mosaic_filter})
+    )
+    SELECT
+        {col_exprs},
+        COUNT(*) AS total_hhs
+    FROM locality_dev.silver.experian_consumerview cv
+    WHERE cv.recd_luid IN (SELECT luid FROM mosaic_hhs)
+    """
+    row = run_query(q)
+    if row.empty:
+        return pd.DataFrame()
+
+    total = int(row["total_hhs"].iloc[0])
+    if total == 0:
+        return pd.DataFrame()
+
+    rows = []
+    for c in candidates:
+        col = c["column_name"]
+        if col in row.columns:
+            overlap_pct = float(row[col].iloc[0]) / total * 100
+            rows.append({
+                "column_name":  col,
+                "label":        c["label"],
+                "source_table": c["source_table"],
+                "overlap_pct":  round(overlap_pct, 1),
+            })
+
+    return (
+        pd.DataFrame(rows)
+        .sort_values("overlap_pct", ascending=False)
+        .reset_index(drop=True)
+    )
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def generate_persona(dma_name: str, top5_json: str) -> str:
-    """LLM: synthesize a 2-3 sentence audience persona from the top 5 Mosaic segments."""
+    """LLM: 2-3 sentence audience persona from top 5 Mosaic segments."""
     segments = json.loads(top5_json)
     lines = "\n".join(
         f"  {i+1}. {s['mosaic_name']} — {s['dma_pct']:.1f}% of HHs "
@@ -246,9 +344,99 @@ def generate_persona(dma_name: str, top5_json: str) -> str:
     return resp.choices[0].message.content.strip()
 
 
-# ── Persona card renderer ──────────────────────────────────────────────────────
+@st.cache_data(ttl=3600, show_spinner=False)
+def llm_narrow_cv_candidates(
+    dma_name: str,
+    top5_json: str,
+    persona_text: str,
+    all_labels_json: str,
+) -> str:
+    """
+    LLM selects ~30 ConsumerView column names most likely to overlap
+    with the Mosaic persona.  Returns JSON list of column names.
+    """
+    segments  = json.loads(top5_json)
+    all_items = json.loads(all_labels_json)   # [{column_name, label, source_table}, ...]
+    mosaic_names = [s["mosaic_name"] for s in segments]
+
+    # Present labels to LLM (column_name only is enough for matching)
+    label_lines = "\n".join(f"- {it['column_name']}: {it['label']}" for it in all_items)
+
+    prompt = (
+        f"You are a data analyst selecting Experian ConsumerView audience segments "
+        f"that are most likely to have high household overlap with a specific Mosaic persona.\n\n"
+        f"DMA: {dma_name}\n"
+        f"Top Mosaic segments: {', '.join(mosaic_names)}\n"
+        f"Persona summary: {persona_text[:400]}\n\n"
+        f"From the ConsumerView columns below, select the 30 most likely to have "
+        f"high household overlap with this persona. Return ONLY a JSON array of the "
+        f"exact column_name strings, no explanation.\n\n"
+        f"ConsumerView columns:\n{label_lines}"
+    )
+    client = openai.OpenAI(
+        api_key=TOKEN,
+        base_url=f"https://{SERVER_HOSTNAME}/serving-endpoints",
+    )
+    resp = client.chat.completions.create(
+        model="databricks-claude-sonnet-4-6",
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=600,
+        temperature=0.2,
+    )
+    raw = resp.choices[0].message.content.strip()
+    # Extract JSON array from response
+    start = raw.find("[")
+    end   = raw.rfind("]") + 1
+    return raw[start:end] if start >= 0 else "[]"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def generate_cv_boolean_logic(
+    dma_name: str,
+    top_cv_json: str,
+    persona_text: str,
+) -> str:
+    """
+    LLM organizes top ConsumerView audiences by overlap into boolean groups.
+    Returns JSON: {"include_any": [...labels], "include_all": [...labels], "exclude": [...labels]}
+    """
+    top_cv = json.loads(top_cv_json)
+    lines  = "\n".join(
+        f"  {i+1}. {r['label']} ({r['overlap_pct']:.1f}% overlap)"
+        for i, r in enumerate(top_cv)
+    )
+    prompt = (
+        f"You are a media planning strategist. Organize these Experian ConsumerView "
+        f"audience segments (ranked by overlap with a Mosaic persona in {dma_name}) "
+        f"into boolean targeting groups for a media buyer.\n\n"
+        f"Persona: {persona_text[:300]}\n\n"
+        f"ConsumerView audiences by overlap:\n{lines}\n\n"
+        f"Return ONLY a JSON object with three keys:\n"
+        f"  include_any: audiences to include if the HH matches ANY of them (primary reach)\n"
+        f"  include_all: audiences the HH should match ALL of (optional refinement; keep short)\n"
+        f"  exclude: audiences that would contradict this persona (optional; keep short or empty)\n\n"
+        f"Use the exact label strings from the list above. Return only valid JSON."
+    )
+    client = openai.OpenAI(
+        api_key=TOKEN,
+        base_url=f"https://{SERVER_HOSTNAME}/serving-endpoints",
+    )
+    resp = client.chat.completions.create(
+        model="databricks-claude-sonnet-4-6",
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=500,
+        temperature=0.2,
+    )
+    raw   = resp.choices[0].message.content.strip()
+    start = raw.find("{")
+    end   = raw.rfind("}") + 1
+    return raw[start:end] if start >= 0 else '{"include_any":[],"include_all":[],"exclude":[]}'
+
+
+# ── Renderers ──────────────────────────────────────────────────────────────────
 def _render_persona_card(
     dma_name: str,
+    dma_code: str,
     top5: pd.DataFrame,
     persona_text: str,
     card_idx: int,
@@ -279,10 +467,10 @@ def _render_persona_card(
         st.dataframe(tbl, use_container_width=True, hide_index=True)
 
     with col_chart:
-        chart = top5.sort_values("index_score", ascending=True)
+        chart  = top5.sort_values("index_score", ascending=True)
         labels = [(n[:32] + "…") if len(n) > 32 else n for n in chart["mosaic_name"].tolist()]
         colors = [LIME if v >= 1.5 else CYAN for v in chart["index_score"]]
-        fig = go.Figure(go.Bar(
+        fig    = go.Figure(go.Bar(
             x=chart["index_score"].tolist(), y=labels,
             orientation="h", marker_color=colors,
             text=[f"{v:.2f}×" for v in chart["index_score"]],
@@ -298,6 +486,7 @@ def _render_persona_card(
                       annotation_text="Natl avg", annotation_font_color=AMBER)
         st.plotly_chart(fig, use_container_width=True, key=f"idx_chart_{card_idx}")
 
+    # AI persona quote
     st.markdown(
         f'<div class="persona-quote">'
         f'<div class="qlabel">✨ AI Persona</div>'
@@ -305,7 +494,152 @@ def _render_persona_card(
         f'</div>',
         unsafe_allow_html=True,
     )
+
+    # ConsumerView suggestion section
+    mosaic_codes = tuple(top5["mosaic_code"].tolist())
+    _render_cv_suggestion_section(
+        dma_name, dma_code, mosaic_codes, top5.to_json(orient="records"),
+        persona_text, card_idx,
+    )
     st.markdown("<br>", unsafe_allow_html=True)
+
+
+def _render_cv_suggestion_section(
+    dma_name: str,
+    dma_code: str,
+    mosaic_codes: tuple,
+    top5_json: str,
+    persona_text: str,
+    card_idx: int,
+) -> None:
+    """Button-gated ConsumerView audience suggestions with boolean logic."""
+    key = f"show_cv_{card_idx}"
+    if key not in st.session_state:
+        st.session_state[key] = False
+
+    if not st.session_state[key]:
+        st.markdown("<div style='margin-top:0.5rem;'></div>", unsafe_allow_html=True)
+        if st.button(
+            "🎯  See suggested ConsumerView audiences for this persona",
+            key=f"btn_cv_{card_idx}",
+        ):
+            st.session_state[key] = True
+            st.rerun()
+        return
+
+    # ── User said yes — run the pipeline ─────────────────────────────────────
+    st.markdown('<div class="cv-section">', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="step-pill">ConsumerView Audiences — {dma_name}</div>',
+        unsafe_allow_html=True,
+    )
+
+    with st.spinner("Loading ConsumerView column catalog…"):
+        aud_df = load_audience_columns()
+
+    all_items = [
+        {"column_name": r["column_name"], "label": fmt_label(r["column_name"]),
+         "source_table": r["source_table"]}
+        for _, r in aud_df.iterrows()
+    ]
+    all_labels_json = json.dumps(all_items)
+
+    with st.spinner("Identifying candidate audiences (semantic pass)…"):
+        candidate_names_json = llm_narrow_cv_candidates(
+            dma_name, top5_json, persona_text, all_labels_json
+        )
+
+    try:
+        candidate_names = json.loads(candidate_names_json)
+    except Exception:
+        candidate_names = []
+
+    # Filter to valid columns from aud_df
+    valid_cols = {r["column_name"] for _, r in aud_df.iterrows()}
+    candidates = [
+        it for it in all_items
+        if it["column_name"] in candidate_names and it["column_name"] in valid_cols
+    ][:30]
+
+    if not candidates:
+        st.warning("No ConsumerView candidates matched. Try reloading.")
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    with st.spinner(f"Computing actual overlap rates for {len(candidates)} candidate segments…"):
+        cv_df = compute_cv_overlap(
+            dma_code, mosaic_codes, json.dumps(candidates)
+        )
+
+    if cv_df.empty:
+        st.warning("No overlap data returned. The Mosaic HH set may not have ConsumerView coverage.")
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    top10 = cv_df.head(10)
+
+    # ── Top 10 overlap table ──────────────────────────────────────────────────
+    st.markdown(
+        f"Top {len(top10)} ConsumerView audiences by household overlap with "
+        f"the {dma_name} Mosaic persona:",
+        unsafe_allow_html=False,
+    )
+    st.dataframe(
+        top10.rename(columns={"label": "Audience", "overlap_pct": "Mosaic HH Overlap %",
+                               "source_table": "Source"})[["Audience", "Mosaic HH Overlap %", "Source"]],
+        use_container_width=True, hide_index=True,
+    )
+
+    # ── LLM boolean logic grouping ────────────────────────────────────────────
+    with st.spinner("Organizing into boolean targeting logic…"):
+        logic_json = generate_cv_boolean_logic(
+            dma_name, top10.to_json(orient="records"), persona_text
+        )
+
+    try:
+        logic = json.loads(logic_json)
+    except Exception:
+        logic = {"include_any": [], "include_all": [], "exclude": []}
+
+    inc_any = logic.get("include_any", [])
+    inc_all = logic.get("include_all", [])
+    exclude = logic.get("exclude",     [])
+
+    def _pill(label: str, cls: str) -> str:
+        return f'<span class="pill {cls}">{label}</span>'
+
+    if inc_any:
+        pills = " ".join(_pill(l, "pill-inc") for l in inc_any)
+        st.markdown(
+            f'<div class="bool-group bool-inc">'
+            f'<div class="bool-head" style="color:#2ECC71;">Include — any of these</div>'
+            f'<div class="bool-pills">{pills}</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    if inc_all:
+        pills = " ".join(_pill(l, "pill-and") for l in inc_all)
+        st.markdown(
+            f'<div class="bool-group bool-and">'
+            f'<div class="bool-head" style="color:{LIGHT_CYAN};">AND — also match all of these (optional)</div>'
+            f'<div class="bool-pills">{pills}</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    if exclude:
+        pills = " ".join(_pill(l, "pill-excl") for l in exclude)
+        st.markdown(
+            f'<div class="bool-group bool-excl">'
+            f'<div class="bool-head" style="color:#E74C3C;">BUT exclude — any of these</div>'
+            f'<div class="bool-pills">{pills}</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    st.caption(
+        "💡 Use these in the **Experian Audiences** tab of the "
+        "Target Market Overview app — switch to Boolean mode and paste the segments above."
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -354,6 +688,7 @@ def main():
         return
 
     for card_idx, dma_name in enumerate(selected_names, start=1):
+        dma_code = dma_code_of[dma_name]
         dma_top5 = (
             top5_all[top5_all["dma_name"] == dma_name]
             .head(5).reset_index(drop=True)
@@ -368,7 +703,7 @@ def main():
             ].to_json(orient="records")
             persona_text = generate_persona(dma_name, top5_json)
 
-        _render_persona_card(dma_name, dma_top5, persona_text, card_idx)
+        _render_persona_card(dma_name, dma_code, dma_top5, persona_text, card_idx)
 
 
 if __name__ == "__main__":
