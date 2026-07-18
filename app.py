@@ -323,12 +323,11 @@ def generate_persona(dma_name: str, top5_json: str) -> str:
         for i, s in enumerate(segments)
     )
     prompt = (
-        f"You are a media planning strategist. Based on the top 5 over-indexing "
-        f"Experian Mosaic audience segments in the {dma_name} DMA, write a 2-3 sentence "
-        f"audience persona capturing this market's dominant household profile — "
-        f"their lifestyle, values, and media consumption habits.\n\n"
-        f"Top 5 over-indexing Mosaic segments in {dma_name}:\n{lines}\n\n"
-        f"Start with \"This market's audience...\" Be specific and actionable for a media buyer."
+        f"Based on these top 5 over-indexing Experian Mosaic segments in {dma_name}:\n{lines}\n\n"
+        f"Respond with exactly two lines — nothing else:\n"
+        f"Line 1: A 3-5 word persona title (e.g. \"Urban Multicultural Strivers\")\n"
+        f"Line 2: One sharp sentence — who these households ARE: their identity, culture, and values. "
+        f"No \"This market's audience\" opener. No media recommendations. Write it like a real person type."
     )
     client = openai.OpenAI(
         api_key=TOKEN,
@@ -485,11 +484,15 @@ def _render_persona_card(
                       annotation_text="Natl avg", annotation_font_color=AMBER)
         st.plotly_chart(fig, use_container_width=True, key=f"idx_chart_{card_idx}")
 
-    # AI persona quote
+    # AI persona — parse title (line 1) + body (line 2) from two-line LLM response
+    _parts = persona_text.strip().split("\n", 1)
+    _title = _parts[0].strip().strip('"').strip("'") if _parts else ""
+    _body  = _parts[1].strip() if len(_parts) > 1 else persona_text
     st.markdown(
         f'<div class="persona-quote">'
-        f'<div class="qlabel">✨ AI Persona</div>'
-        f'<div class="qtext">{persona_text}</div>'
+        f'<div class="qlabel">✨ Persona</div>'
+        f'<div style="font-size:1.05rem;font-weight:700;color:#C5E063;margin-bottom:0.35rem;">{_title}</div>'
+        f'<div class="qtext">{_body}</div>'
         f'</div>',
         unsafe_allow_html=True,
     )
